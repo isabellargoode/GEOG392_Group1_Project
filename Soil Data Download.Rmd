@@ -1,0 +1,175 @@
+---
+title: "SOIL EXPORT"
+author: "Abigail Henning"
+date: "2026-10-15"
+output: html_document
+---
+
+```{r}
+#install.packages("soilDB", dependencies = TRUE)
+library(soilDB)
+library(terra)
+library(dplyr)
+library(sf)
+```
+
+1: Import grid shp and extract individual files for later use
+
+```{r}
+
+#Grid created in ArcGIS Pro using fishnet then intersecting with AOI, creating a file of 29 tiles
+#Splitting the shp into individual files to loop through SSURGO query
+grid <- st_read("C:\\Users\\henni\\OneDrive\\Desktop\\1_FALL 2026\\GEOG 392\\project\\GRID\\GridFeatures.shp")
+
+grid$ID <- seq_len(nrow(grid)) #assigning ID for every row
+
+#Setting directory for export
+output_dir <- "C:/Users/henni/OneDrive/Desktop/1_FALL 2026/GEOG 392/project/GRID/GridParts"
+dir.create(output_dir, showWarnings = FALSE)
+
+#Loop through the 29 tiles and save each as a file
+lapply(unique(grid$ID), function(id) {
+  single_tile <- grid[grid$ID == id, ]
+  st_write(
+    single_tile, 
+    dsn = file.path(output_dir, paste0("tile_", id, ".shp")), #naming convention
+    quiet = TRUE, #less text in response
+    delete_dsn = TRUE #to override
+  )
+})
+
+```
+--------------------------------------------------------------------------------
+
+2) Mukey query and chunking to download data
+
+The project AOI is far too large for a single query for SDA_spatialQuery, so I constructed an lapply loop to process the 29 tiles I previously split into files
+
+```{r}
+
+tile_mukeys_list <- lapply(1:29, function(i) {
+  
+  tile_path <- sprintf("C:/Users/henni/OneDrive/Desktop/1_FALL 2026/GEOG 392/project/GRID/GridParts/tile_%d.shp", i)
+  tile_aoi <- st_read(tile_path, quiet = TRUE)
+  
+  spatial_mu <- SDA_spatialQuery(tile_aoi, what = "mukey")
+  return(as.character(spatial_mu$mukey)) #
+
+})
+
+# Combine all tile mukeys into one unique vector with no duplicate mukeys
+target_mukeys <- unique(unlist(tile_mukeys_list))
+
+```
+
+Custom query adapted from the soilDB how to use article
+https://ncss-tech.github.io/soilDB/articles/sda.html#basic-sda_query-function
+Created chunks using makeChunks from soilDB that fit the SDA query maximum, run query, then recombine
+
+```{r}
+
+chunk_size <- 500
+chunks <- soilDB::makeChunks(target_mukeys, size = chunk_size)
+
+results_list <- lapply(split(target_mukeys, chunks), function(chunk_keys) {
+  
+  in_clause <- soilDB::format_SQL_in_statement(chunk_keys) 
+  
+  q <- sprintf("
+    SELECT
+      mu.mukey,
+      AVG(ch.ksat_r) AS ksat_surface,
+      AVG(ch.claytotal_r) AS clay_percent_surface
+    FROM mapunit AS mu
+    INNER JOIN component AS co ON co.mukey = mu.mukey
+    INNER JOIN chorizon AS ch ON ch.cokey = co.cokey
+    WHERE ch.hzdept_r = 0
+      AND mu.mukey IN %s
+    GROUP BY mu.mukey
+  ", in_clause)
+  
+  res <- SDA_query(q)
+  
+  return(res)
+})
+
+#end of adapted code section
+
+recombine <- bind_rows(results_list)
+
+head(recombine)
+
+```
+
+````````````````````````````````````````````````````````````````````````````````
+
+3: Using mukeys to download shell raster files
+
+Create the mukey raster using the same 29 tiles and recombining
+
+```{r}
+
+#calling mukey rasters for each of the 29 tiles with 30m res
+
+raster_tiles <- lapply(1:29, function(i) {
+  tile_path <- sprintf("C:/Users/henni/OneDrive/Desktop/1_FALL 2026/GEOG 392/project/GRID/GridParts/tile_%d.shp", i)
+  tile_aoi <- vect(tile_path)
+  
+  #download raster tile
+  tile_r <- mukey.wcs(tile_aoi, res = 30)
+  
+  return(tile_r)
+})
+
+#combine grid rasters of mukey tiles
+tile_col <- sprc(raster_tiles)
+ssurgo_raster <- merge(tile_col)
+
+```
+
+Creating matrix for each data type, matching the crs, and croping to aoi
+
+```{r}
+
+recombine$mukey <- as.numeric(recombine$mukey)
+ksat_matrix <- as.matrix(recombine[, c("mukey", "ksat_surface")])
+clay_matrix <- as.matrix(recombine[, c("mukey", "clay_percent_surface")])
+
+#reclassify the recombine columns with the mukey raster just created
+ksat_raster <- classify(ssurgo_raster, ksat_matrix, others = NA)
+clay_raster <- classify(ssurgo_raster, clay_matrix, others = NA)
+
+#reporject the aoi
+aoi <- vect("C:\\Users\\henni\\OneDrive\\Desktop\\1_FALL 2026\\GEOG 392\\project\\aoi.shp")
+print(crs(aoi))
+aoi_proj <- project(aoi, crs(ksat_raster))
+
+#crop and mask everything down to aoi
+ksat_final <- mask(crop(ksat_raster, aoi_proj), aoi_proj)
+clay_final <- mask(crop(clay_raster, aoi_proj), aoi_proj)
+
+```
+
+
+````````````````````````````````````````````````````````````````````````````````
+
+4: Writing rasters to process in Python
+
+```{r}
+
+#write rasters for each metric for processing in Python
+writeRaster(ksat_final, "texas_gulf_ksat_surface_aoi.tif", overwrite = TRUE)
+writeRaster(clay_final, "texas_gulf_clay_surface_aoi.tif", overwrite = TRUE)
+
+```
+Plotting to check data
+
+```{r}
+
+clay_rast <- rast("C:\\Users\\henni\\OneDrive\\Desktop\\1_FALL 2026\\GEOG 392\\project\\Rexport\\texas_gulf_clay_surface_aoi.tif")
+ksat_rast <- rast("C:\\Users\\henni\\OneDrive\\Desktop\\1_FALL 2026\\GEOG 392\\project\\Rexport\\texas_gulf_ksat_surface_aoi.tif")
+
+plot(clay_rast, main="clay")
+plot(ksat_rast, main="ksat")
+
+```
